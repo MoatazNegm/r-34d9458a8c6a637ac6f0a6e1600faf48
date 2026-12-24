@@ -3,6 +3,8 @@
 // Put your import lines in the region "imports"; the names of the libraries are used as they are (no renaming).
 
 // ==== BEGIN imports ====
+import { receiveLot, supplierRef, syncLots } from './shared/supplierStock.js';
+import { takeForPart, takeForDelivery, giveBack, removeReceived, reversePart, receivedSupplier, receiveFromLine } from './shared/supplierMoves.js';
 // ==== END imports ====
 
 // ==== BEGIN r01 (reserve-and-receipts) ====
@@ -45,6 +47,7 @@ const reconcileInventory = (oldOrder, newOrder, db) => {
         if (!invItem) return;
         const st = Number(invItem.quantityInStock) || 0, rs = Number(invItem.quantityReserved) || 0;
         invItem.quantityReserved = Number((d > 0 ? Math.max(rs, Math.min(st, rs + d)) : Math.max(0, rs + d)).toFixed(3));
+        syncLots(invItem);
         tookBack = true;
     });
     // Apply updates to db.inventory
@@ -56,6 +59,7 @@ const reconcileInventory = (oldOrder, newOrder, db) => {
                 // ERP-CONSUME-NORESERVE (coder consume): an odd stored reservation (text, object) is read as a number, so a text "6" is not
                 // joined as text ("6"+2 = "62") and an object does not become NaN (stored as null); a number reads exactly as before
                 invItem.quantityReserved = Math.max(0, (Number(invItem.quantityReserved) || 0) + delta);
+                syncLots(invItem);
                 console.log(`[Inventory] Reconciled ${invItem.sku}: Delta ${delta}, New Reserved: ${invItem.quantityReserved}`);
             }
         });
@@ -94,7 +98,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                     comp.stockBooked = Number(comp.quantity) || 0;
                     const cost = Number(comp.unitCost) || 0;
 
-                    invItem.quantityInStock = (Number(invItem.quantityInStock) || 0) + qty;
+                    receiveLot(invItem, item.productionType === 'OUTSOURCING' ? null : supplierRef(db.suppliers, comp.supplierId), qty);
                     invItem.lastCost = cost; // Update valuation
 
                     console.log(`[Stock Replenishment] Added ${qty} to ${invItem.sku}. New Stock: ${invItem.quantityInStock}. Cost updated to ${cost}.`);
@@ -134,11 +138,9 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                         const invItem = db.inventory.find(inv => inv.id === comp.inventoryItemId);
                         if (invItem) {
                             const consumedQty = Math.max(0, (comp.quantity || 0) - (comp.consumedQty || 0));
-                            const currentStock = invItem.quantityInStock !== undefined ? invItem.quantityInStock : (invItem.quantity || 0);
 
-                            invItem.quantityInStock = Math.max(0, currentStock - consumedQty);
+                            takeForPart(invItem, comp, consumedQty);
                             // quantityReserved will be handled by reconcileInventory side-effect
-                            if (invItem.quantity !== undefined) delete invItem.quantity;
                             comp.consumedQty = comp.quantity || 0;
                             
                             comp.source = 'CONSUMED';
@@ -180,7 +182,9 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
             }
             comp.inventoryItemId = invItem.id;
             const currentStock = invItem.quantityInStock !== undefined ? invItem.quantityInStock : (invItem.quantity || 0);
-            invItem.quantityInStock = currentStock + qtyToIncr;
+            invItem.quantityInStock = currentStock;
+            if (qtyToIncr > 0) receiveLot(invItem, supplierRef(db.suppliers, comp.supplierId), qtyToIncr);
+            else if (qtyToIncr < 0) removeReceived(invItem, comp.supplierId, -qtyToIncr);
             // R21 (C08): remember what was already booked to stock for this component, so handleStockReceipts
             // does not add the full quantity a second time when the component status becomes RECEIVED.
             comp.stockBooked = (Number(comp.stockBooked) || 0) + qtyToIncr;
@@ -201,6 +205,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
         } else if (action === 'RELEASE') {
             if (invItem && (invItem.quantityReserved || 0) > 0) {
                 invItem.quantityReserved = Math.max(0, (invItem.quantityReserved || 0) - (comp.quantity || 0));
+                syncLots(invItem);
                 invItem.lastUpdated = new Date().toISOString();
                 console.log(`[Inventory] Released Stock: ${invItem.description}. New Rsrv: ${invItem.quantityReserved}`);
             }
@@ -236,7 +241,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
 
                 let invItem = db.inventory.find(i => (i.sku && sku && i.sku.toLowerCase() === sku.toLowerCase()) || (i.description && desc && i.description.toLowerCase() === desc.toLowerCase()));
                 if (invItem) {
-                    invItem.quantityInStock = (Number(invItem.quantityInStock) || 0) + hubQty;
+                    receiveFromLine(invItem, db.suppliers, item.components, hubQty);
                     invItem.lastCost = cost || invItem.lastCost || 0;
                     invItem.lastUpdated = new Date().toISOString();
                     delete invItem.orderRef;
@@ -246,7 +251,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                         id: `inv_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
                         sku: sku,
                         description: desc,
-                        quantityInStock: hubQty,
+                        quantityInStock: 0,
                         quantityReserved: 0,
                         category: 'Mechanical',
                         unit: unit,
@@ -255,6 +260,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                         lastUpdated: new Date().toISOString()
                     };
                     db.inventory.push(invItem);
+                    receiveFromLine(invItem, db.suppliers, item.components, hubQty);
                 }
 
                 if (!invItem.logs) invItem.logs = [];
@@ -319,7 +325,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                             id: `inv_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
                             sku: comp.componentNumber || comp.supplierPartNumber || `SKU-${Date.now()}`,
                             description: comp.description,
-                            quantityInStock: receivedQty,
+                            quantityInStock: 0,
                             quantityReserved: 0,
                             category: 'Mechanical',
                             unit: comp.unit || 'pcs',
@@ -328,6 +334,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                             lastUpdated: new Date().toISOString()
                         };
                         db.inventory.push(invItem);
+                        giveBack(invItem, comp, receivedQty, receivedSupplier(db.suppliers, comp));
                     }
 
                     if (!invItem.logs) invItem.logs = [];
@@ -359,16 +366,11 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                             // production used, nothing for a cancelled order, which gave it back at the cancel). Before, it gave back its whole
                             // quantity: made-up ORD-E1 (3 of k6 from stock, 1 used, 2 reserved) released 3, taking 1 off another order's reservation.
                             { const resQ = hdRejected ? null : compReservedQty(order, comp);
-                              if (resQ > 0) invItem.quantityReserved = Math.max(0, Number(((Number(invItem.quantityReserved) || 0) - resQ).toFixed(3))); }
+                              if (resQ > 0) { invItem.quantityReserved = Math.max(0, Number(((Number(invItem.quantityReserved) || 0) - resQ).toFixed(3))); syncLots(invItem); } }
                             if (comp.source === 'STOCK' && ['RESERVED', 'AVAILABLE'].includes(comp.status)) {
                                 // released above
                             } else if (['RECEIVED', 'STOCKED', 'IN_STOCK', 'CONSUMED', 'Manufactured'].includes(comp.status) && !comp.allocatedFromStockOrderId) { // v1.0001345 (O2): see DELIVERED_BACK_F; round 2: no allocation entry (its used units stay used)
-                                if (comp.receivedQty && comp.receivedQty > 0) {
-                                    invItem.quantityInStock = Math.max(0, (invItem.quantityInStock || 0) - comp.receivedQty);
-                                }
-                                if (comp.consumedQty && comp.consumedQty > 0) {
-                                    invItem.quantityInStock = (invItem.quantityInStock || 0) + comp.consumedQty;
-                                }
+                                reversePart(invItem, comp);
                             }
                             invItem.lastUpdated = new Date().toISOString();
                         }
@@ -406,9 +408,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                         const wanted = Math.min(comp.quantity || 0, Number(((comp.quantity || 0) * Math.min(1, mItem.manufacturedQty / (effQ || 1))).toFixed(3)));
                         const delta = Number((wanted - (comp.consumedQty || 0)).toFixed(3));
                         if (delta > 0) {
-                            const cur = invItem.quantityInStock !== undefined ? invItem.quantityInStock : (invItem.quantity || 0);
-                            invItem.quantityInStock = Math.max(0, cur - delta);
-                            if (invItem.quantity !== undefined) delete invItem.quantity;
+                            takeForPart(invItem, comp, delta);
                             comp.consumedQty = (comp.consumedQty || 0) + delta;
                             if (comp.consumedQty >= (comp.quantity || 0) - 0.0005) comp.source = 'CONSUMED';
                         }
@@ -460,8 +460,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                         if (cfcConsumedQty > currentStock) {
                             throw new Error(`Insufficient stock for component ${cfcComp.description}. Available: ${currentStock}, Requested: ${cfcConsumedQty}`);
                         }
-                        cfcInvItem.quantityInStock = Math.max(0, currentStock - cfcConsumedQty);
-                        if (cfcInvItem.quantity !== undefined) delete cfcInvItem.quantity;
+                        takeForPart(cfcInvItem, cfcComp, cfcConsumedQty);
                         // ERP-CONSUME-NORESERVE (coder consume): a stock item with no reservation field (or null, '', text, object) counts as 0 reserved here, like the other inventory paths; before, this log line threw and the consume was refused with a raw script error
                         console.log(`[Inventory] [CONSUME_COMP] Consumed ${cfcConsumedQty.toFixed(2)} of ${cfcInvItem.sku}. InStock: ${cfcInvItem.quantityInStock.toFixed(2)}, Reserved: ${(Number(cfcInvItem.quantityReserved) || 0).toFixed(2)}`);
                     }
@@ -505,7 +504,7 @@ const handleStockReceipts = (oldOrder, newOrder, db) => {
                                 const take = Math.min(leftToTake, (sc.quantity || 0) - (sc.consumedQty || 0));
                                 if (take <= 0) return;
                                 const invS = (db.inventory || []).find(x => x.id === sc.inventoryItemId);
-                                if (invS) invS.quantityInStock = (invS.quantityInStock !== undefined ? invS.quantityInStock : (invS.quantity || 0)) - take;
+                                if (invS) takeForDelivery(invS, sc, take);
                                 sc.consumedQty = (sc.consumedQty || 0) + take;
                                 leftToTake -= take;
                             });
